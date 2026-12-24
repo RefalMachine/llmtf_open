@@ -104,11 +104,7 @@ class CopyText(DarumeruTask):
                 "lcs": 0.0,
             }
         y_true = sample['inputs']['text']
-        if not self.model_leading_space:
-            y_true = ' ' + y_true
-        y_true_tokens = self.model_tokenizer(y_true, add_special_tokens=False)['input_ids']
-
-        src_tokens_len = min(len(y_true_tokens), self._max_task_new_tokens)
+        src_tokens_len = min(self.reference_lengths[y_true], self._max_task_new_tokens)
         predict_tokens_len = len(y_pred_tokens)
 
         len_metric = min(predict_tokens_len / src_tokens_len, src_tokens_len / predict_tokens_len)
@@ -133,16 +129,23 @@ class CopyText(DarumeruTask):
         }
 
     def load_dataset(self, model: BaseLLM, max_prompt_len: int, max_sample_per_dataset: int, few_shot_count: int, **kwargs) -> Tuple[List[Dict], List[Dict]]:
-        backend = getattr(model, 'backend', model)
-        if not hasattr(backend, 'tokenizer') or not hasattr(backend, 'leading_space'):
-            raise NotImplementedError(
-                f"{type(backend).__name__} cannot run {self.run_name()}: "
-                "CopyText requires a local tokenizer, leading-space metadata, "
-                "and token ids in generation output"
-            )
-        self.model_tokenizer = model.tokenizer
-        self.model_leading_space = model.leading_space
-        return super().load_dataset(model, max_prompt_len=max_prompt_len, max_sample_per_dataset=max_sample_per_dataset, few_shot_count=few_shot_count, **kwargs)
+        if not callable(getattr(model, 'count_tokens_for_prompt', None)) or not hasattr(model, 'leading_space'):
+            raise NotImplementedError("CopyText requires a local tokenizer or a vLLM API with raw tokenization, leading-space metadata and generated token IDs")
+       
+        prefix = '' if model.leading_space else ' '
+        messages, samples = super().load_dataset(model, max_prompt_len=max_prompt_len, max_sample_per_dataset=max_sample_per_dataset,
+            few_shot_count=few_shot_count, **kwargs)
+        
+        # Resolve all reference lengths before generation, without changing logged samples.
+        self.reference_lengths = {}
+        for index, row in enumerate(samples):
+            text = row['sample']['inputs']['text']
+            if text not in self.reference_lengths:
+                count = model.count_tokens_for_prompt(prefix + text)
+                if count <= 0:
+                    raise ValueError(f"{self.run_name()} reference {index} has no tokens")
+                self.reference_lengths[text] = count
+        return messages, samples
     
     def get_answer(self, sample):
         return ' ' + sample['inputs']['text']

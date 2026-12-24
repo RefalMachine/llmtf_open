@@ -166,17 +166,9 @@ class BaseLLM(Base):
             "and handle an unavailable count (None)."
         )
 
-    def count_tokens_for_prompt(self, **kwargs):
-        """Debug-only: tokenize a bare string.
-
-        Optional: supported only on local backends (HF/vLLM). The API
-        backend has no local tokenizer and raises NotImplementedError.
-        """
-        raise NotImplementedError(
-            "count_tokens_for_prompt is supported only on local backends (HF/vLLM) "
-            "that have a local tokenizer; the API backend has no local tokenizer. "
-            "Use count_tokens_for_messages on messages."
-        )
+    def count_tokens_for_prompt(self, prompt):
+        """Count raw text tokens without a chat template or added special tokens."""
+        raise NotImplementedError("This model does not support raw text tokenization")
 
     @abstractmethod
     def add_stop_strings(self, stop_strings):
