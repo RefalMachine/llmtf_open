@@ -1,18 +1,39 @@
 import os
 import argparse
 import subprocess
-from queue import Empty, Queue
+import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
 import requests
 import time
 from benchmark.config import build_evaluate_command, load_benchmark_config
 from llmtf.evaluator import Evaluator
+from llmtf.task_selection import resolve_task_names
+from llmtf.tasks import TASK_REGISTRY
 
-def run_eval(args, config, task):
+
+def group_outputs(config):
+    owners = {}
+    outputs = []
+    for group in config.tasks:
+        names = []
+        for name in resolve_task_names(group.datasets, TASK_REGISTRY):
+            entry = TASK_REGISTRY[name]
+            params = dict(entry.get('params', {}))
+            params.setdefault('name_suffix', group.evaluation.get('name_suffix'))
+            output = entry['class'](**params).run_name().replace('/', '_')
+            if output in owners:
+                raise ValueError(f"Groups {owners[output]} and {group.name} share output {output}")
+            owners[output] = group.name
+            names.append(output)
+        outputs.append(names)
+    return outputs
+
+
+def run_eval(args, config, task, output_dir):
     """Запускает один таск оценки модели через API."""
-    if args.output_dir is not None:
-        output_dir = args.output_dir
-    else:
-        output_dir = os.path.join(os.getcwd(), 'llmtf_eval')
     if 'batch_size' not in task.evaluation:
         task = type(task)(task.name, task.datasets, task.enable_thinking,
                           {**task.evaluation, 'batch_size': 10000000}, task.generation)
@@ -22,6 +43,7 @@ def run_eval(args, config, task):
         api_profile=args.api_profile,
     )
 
+    command[0] = sys.executable
     command = [str(c) for c in command]
     print(f"[worker] Running command: {' '.join(command)}", flush=True)
 
@@ -36,6 +58,50 @@ def run_eval(args, config, task):
 
     return True
 
+
+def run_groups(args, config, output_dir):
+    if args.num_workers == 1:
+        return all(run_eval(args, config, group, output_dir) for group in config.tasks)
+    outputs = group_outputs(config)
+    root = Path(output_dir).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    stop = Event()
+
+    def run_group(group, names):
+        if stop.is_set():
+            return
+        try:
+            # Each evaluator scans its directory for totals and writes its own report.
+            with TemporaryDirectory(dir=root, prefix='.worker-') as directory:
+                work = Path(directory)
+                (work / 'evaluation_log.txt').symlink_to(root / 'evaluation_log.txt')
+                for name in names:
+                    total = root / f'{name}_total.jsonl'
+                    if total.exists():
+                        (work / total.name).symlink_to(total)
+                if not run_eval(args, config, group, directory):
+                    stop.set()
+                for name in names:
+                    total = work / f'{name}_total.jsonl'
+                    if total.is_symlink():
+                        continue
+                    if args.force_recalc:
+                        (root / total.name).unlink(missing_ok=True)
+                    for suffix in ('_params', '', '_aggregation_details', '_total'):
+                        artifact = work / f'{name}{suffix}.jsonl'
+                        if artifact.exists():
+                            artifact.replace(root / artifact.name)
+        except Exception:
+            stop.set()
+            raise
+
+    with ThreadPoolExecutor(max_workers=args.num_workers) as pool:
+        futures = [pool.submit(run_group, group, names) for group, names in zip(config.tasks, outputs)]
+        for future in as_completed(futures):
+            future.result()
+    return not stop.is_set()
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description="Run tasks evaluation with an OpenAI-compatible API")
 
@@ -49,7 +115,10 @@ if __name__ == '__main__':
     parser.add_argument('--benchmark_config', required=True)
     parser.add_argument('--output_dir', default=None)
     parser.add_argument('--force_recalc', action='store_true')
+    parser.add_argument('--num_workers', type=int, default=1, help='Concurrent evaluation groups')
     args = parser.parse_args()
+    if args.num_workers < 1:
+        parser.error('--num_workers must be positive')
 
     retries = 100
     while retries > 0:
@@ -67,28 +136,10 @@ if __name__ == '__main__':
     
     config = load_benchmark_config(args.benchmark_config)
 
-    # Создаем и заполняем очередь задач
-    task_queue = Queue()
-    for task in config.tasks:
-        task_queue.put(task)
-
-    print(f"[Worker] Started", flush=True)
-    while True:
-        try:
-            # Неблокирующее получение задачи из очереди
-            task_group = task_queue.get_nowait()
-            print(f"[Worker] Took task: {task_group.name}", flush=True)
-            if not run_eval(args, config, task_group):
-                raise SystemExit(1)
-        except Empty:
-            # Если очередь пуста, воркер завершает работу
-            print(f"[Worker] No more tasks. Exiting.", flush=True)
-            break
-        except Exception as e:
-            print(f"[Worker] An unexpected error occurred: {e}", flush=True)
-            raise
-
     output_dir = args.output_dir or os.path.join(os.getcwd(), 'llmtf_eval')
+    succeeded = run_groups(args, config, output_dir)
     if os.path.isdir(output_dir):
         Evaluator().create_report(output_dir)
+    if not succeeded:
+        raise SystemExit(1)
     print("\nAll evaluation tasks completed.")

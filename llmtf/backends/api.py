@@ -6,6 +6,7 @@ import os
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from threading import local
 
 import requests
 import tqdm
@@ -34,8 +35,8 @@ class APIBackend(Backend):
     """OpenAI-compatible HTTP backend with optional vLLM extensions.
 
     Supports generate / calculate_tokens_proba. PPL not supported.
-    return_tokens=True raises NotImplementedError. Reasoning orchestration
-    lives on the LLM level.
+    Raw tokenization and return_tokens=True require the vLLM profile.
+    Reasoning orchestration lives on the LLM level.
 
     assistant_continuation_method="chat" is the default. "rendered_prompt"
     is an experimental, explicit vLLM-only compatibility path; see
@@ -65,11 +66,14 @@ class APIBackend(Backend):
             raise ValueError("rendered_prompt requires api_profile=vllm")
         self.assistant_continuation_method = assistant_continuation_method
         self._candidate_token_cache = {}
+        self._leading_space = None
+        self._generated_ids_verified = False
         if not 1 <= int(calculate_tokens_proba_logprobs_count) <= 100:
             raise ValueError(
                 "calculate_tokens_proba_logprobs_count must be between 1 and 100"
             )
         self.api_base = api_base.rstrip('/').removesuffix('/v1')
+        self._http = local()
         self.num_procs = int(num_procs or os.getenv('OPENAI_MAX_CONCURRENCY', '20'))
         self.api_key = api_key or os.getenv('OPENAI_API_KEY', 'EMPTY')
         self.request_timeout = float(request_timeout)
@@ -120,6 +124,9 @@ class APIBackend(Backend):
         return {'Authorization': 'Bearer ' + self.api_key}
 
     def _request(self, method, path, **kwargs):
+        if not hasattr(self._http, 'session'):
+            self._http.session = requests.Session()
+        session = self._http.session
         url = self.api_base + path
         display_url = ('<redacted>' + path) if self.redact_endpoint else url
         kwargs.setdefault('headers', self._headers)
@@ -128,7 +135,9 @@ class APIBackend(Backend):
         last_error = None
         for attempt in range(self.max_retries + 1):
             try:
-                response = requests.request(method, url, **kwargs)
+                # Reuse connections without carrying cookies between independent requests.
+                session.cookies.clear()
+                response = session.request(method, url, **kwargs)
             except requests.RequestException as exc:
                 last_error = exc
                 if attempt == self.max_retries:
@@ -174,6 +183,8 @@ class APIBackend(Backend):
         self.conversation_template_path = conversation_template_path
         self.model_name = model_dir
         self._candidate_token_cache.clear()
+        self._leading_space = None
+        self._generated_ids_verified = False
         try:
             model_data = self._request('GET', '/v1/models').json().get('data')
             if not isinstance(model_data, list):
@@ -290,11 +301,43 @@ class APIBackend(Backend):
             "integer when a server counter is available, otherwise None."
         )
 
-    def count_tokens_for_prompt(self, prompt=None, *args, **kwargs):
-        raise NotImplementedError(
-            "[debug] APIBackend has no local tokenizer; use count_tokens_for_messages "
-            "on messages."
-        )
+    def _tokenize_text(self, text, *, return_token_strs=False):
+        if not self._use_vllm_extensions:
+            raise NotImplementedError("Raw text tokenization requires api_profile=vllm")
+        
+        payload = {'model': self.model_name, 'prompt': text, 'add_special_tokens': False}
+        if return_token_strs:
+            payload['return_token_strs'] = True
+            
+        return self._request('POST', '/tokenize', json=payload).json()
+
+    def count_tokens_for_prompt(self, prompt):
+        data = self._tokenize_text(prompt)
+        count = data.get('count')
+
+        if type(count) is not int or count < 0:
+            raise ValueError("vLLM /tokenize must return a non-negative integer count")
+        if 'tokens' in data and (not isinstance(data['tokens'], list) or len(data['tokens']) != count):
+            raise ValueError("vLLM /tokenize count does not match tokens")
+        
+        return count
+
+    @property
+    def leading_space(self):
+        if self._leading_space is None:
+            data = self._tokenize_text('1', return_token_strs=True)
+            tokens = self._require_token_ids(data)
+
+            if len(tokens) > 1:
+                self._leading_space = True
+            else:
+                strings = data.get('token_strs')
+                if (not isinstance(strings, list) or len(strings) != 1 or not isinstance(strings[0], str) or not strings[0]):
+                    raise ValueError("vLLM /tokenize must return token_strs for the leading-space probe")
+                
+                self._leading_space = len(strings[0]) != 1
+
+        return self._leading_space
 
     def count_tokens_for_messages(self, messages, *, continue_last_assistant_message=True, add_think_token=False):
         _messages = self._preprocess_messages(messages)
@@ -515,8 +558,8 @@ class APIBackend(Backend):
         enable_thinking=False,
         **kwargs
     ):
-        if return_tokens:
-            raise NotImplementedError
+        if return_tokens and not self._use_vllm_extensions:
+            raise NotImplementedError("return_tokens=True requires api_profile=vllm")
 
         messages = self._preprocess_messages(messages)
         prefill_decision = self._resolve_prefill_decision(
@@ -559,7 +602,7 @@ class APIBackend(Backend):
                     'include_stop_str_in_output': include_stop_str_in_output,
                     'chat_template_kwargs': {'enable_thinking': enable_thinking},
                 })
-                if not skip_special_tokens:
+                if return_tokens or not skip_special_tokens:
                     # Reasoning needs the terminal ID to remove a native EOS
                     # from the assistant turn before requesting the answer.
                     payload['return_token_ids'] = True
@@ -570,7 +613,17 @@ class APIBackend(Backend):
 
             data = r.json()
             choice = data['choices'][0]
-            outputs.append(choice['text'] if path == '/v1/completions' else choice['message']['content'])
+            generated_len = data.get('usage', {}).get('completion_tokens')
+            text = choice['text'] if path == '/v1/completions' else choice['message']['content']
+            
+            if return_tokens:
+                ids = choice.get('token_ids')
+                if generated_len is not None and generated_len != len(ids):
+                    raise ValueError("vLLM completion_tokens does not match the number of generated token IDs")
+                generated_len = len(ids)
+                outputs.append({'text': text, 'tokens': ids})
+            else:
+                outputs.append(text)
             termination = vllm_generation_termination(
                 choice.get('finish_reason'), choice.get('stop_reason'),
                 has_stop_reason=self._use_vllm_extensions and 'stop_reason' in choice,
@@ -587,9 +640,7 @@ class APIBackend(Backend):
                     raise ValueError('vLLM /detokenize must return terminal EOS text')
                 termination['terminal_text'] = terminal_text
             terminations.append(termination)
-            completion_tokens.append(
-                data.get('usage', {}).get('completion_tokens')
-            )
+            completion_tokens.append(generated_len)
 
         if len(outputs) == 1:
             outputs = outputs[0]
@@ -629,15 +680,24 @@ class APIBackend(Backend):
 
         results_ordered = [None] * len(messages_batch)
 
+        start = 0
+        if return_tokens and not self._generated_ids_verified:
+            try:
+                results_ordered[0] = self.generate(messages_batch[0], **kw)
+            except Exception as exc:
+                raise BackendBatchError({0: exc}) from exc
+            self._generated_ids_verified = True
+            start = 1
+
         with ThreadPoolExecutor(max_workers=self.num_procs) as executor:
             future_to_idx = {
-                executor.submit(APIBackend.generate, self, msg, **kw): i
-                for i, msg in enumerate(messages_batch)
+                executor.submit(APIBackend.generate, self, messages_batch[i], **kw): i
+                for i in range(start, len(messages_batch))
             }
 
             pbar = tqdm.tqdm(
                 as_completed(future_to_idx),
-                total=len(messages_batch),
+                total=len(future_to_idx),
                 desc="Generating Batches"
             )
 
@@ -781,12 +841,7 @@ class APIBackend(Backend):
         if add_special_tokens:
             raise ValueError('Candidate tokenization must not add special tokens')
         if text not in self._candidate_token_cache:
-            response = self._request('POST', '/tokenize', json={
-                'model': self.model_name, 'prompt': text, 'add_special_tokens': False,
-            })
-            self._candidate_token_cache[text] = tuple(
-                self._require_token_ids(response.json())
-            )
+            self._candidate_token_cache[text] = tuple(self._require_token_ids(self._tokenize_text(text)))
         return {'input_ids': list(self._candidate_token_cache[text])}
 
     def _generative_tokens_proba(self, messages, candidates, continue_last_assistant_message, prefill_decision):
